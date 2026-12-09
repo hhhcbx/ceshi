@@ -11,9 +11,16 @@
   CREMA-D 官方仓库根目录：finishedResponses.csv、finishedEmoResponses.csv；
       tabulatedVotes.csv（根目录或 processedResults/ 下）若存在，用于逐格核对票数
   RAVDESS 论文补充材料 S5 Table（journal.pone.0196391.s008.xlsx），用其中的 Speech_EmoCategory 表
+  EmotionTalk 标注根目录：其下有 Audio、Video、Multimodal（及 Text）四个标注包，
+      每个话语一个 JSON（可在任意层子目录中），文件名为话语 ID
 
 用法：
-  python label_analysis.py --cremad /path/to/CREMA-D --ravdess /path/to/S5.xlsx --out results/
+  python label_analysis.py --cremad /path/to/CREMA-D --ravdess /path/to/S5.xlsx \
+      --emotiontalk /path/to/EmotionTalk标注根目录 --out results/
+
+EmotionTalk 会多输出一份 emotiontalk_audit.json：核对 emotion_result 的来源、
+各标注包之间的一致程度、标注键 A–E 是否对应固定的人。
+--emotiontalk-keys BCDE 可只用部分标注键重算，用于敏感性比较。
 
 新增数据集只需写一个返回 Dataset 的读取函数。
 """
@@ -21,6 +28,7 @@
 import argparse
 import json
 import os
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 
 import numpy as np
@@ -89,6 +97,97 @@ def load_ravdess(xlsx):
         clips = sub.index.to_numpy()
         actors = sub.ActorID.to_numpy()
     return Dataset("RAVDESS-Speech", classes, [0, 1], clips, actors, votes)
+
+
+ET_DIRS = {"T": "Text", "A": "Audio", "V": "Video", "AV": "Multimodal"}
+
+
+def read_emotiontalk(root):
+    """返回 {条件: {话语 ID: JSON 内容}}。"""
+    sub = {d.lower(): d for d in os.listdir(root) if os.path.isdir(os.path.join(root, d))}
+    raw = {}
+    for c, name in ET_DIRS.items():
+        if name.lower() not in sub:
+            continue
+        recs = {}
+        for dp, _, fs in os.walk(os.path.join(root, sub[name.lower()])):
+            for fn in fs:
+                if fn.endswith((".json", ".jsonl")):
+                    with open(os.path.join(dp, fn), encoding="utf-8") as f:
+                        recs[os.path.splitext(fn)[0]] = json.loads(f.read())
+        raw[c] = recs
+    return raw
+
+
+def load_emotiontalk(raw, keys="ABCDE"):
+    ids = sorted(set.intersection(*[set(raw[c]) for c in CONDS]))
+    classes = sorted({raw[c][i]["data"][k]["emotion"]
+                      for c in CONDS for i in ids for k in keys if k in raw[c][i]["data"]})
+    ci = {e: j for j, e in enumerate(classes)}
+    votes = {c: np.array([[ci[raw[c][i]["data"][k]["emotion"]] if k in raw[c][i]["data"] else -1
+                           for k in keys] for i in ids]) for c in CONDS}
+    name = "EmotionTalk" if keys == "ABCDE" else f"EmotionTalk（标注键 {keys}）"
+    return Dataset(name, classes, [ci["neutral"]], np.array(ids),
+                   np.array([str(raw["AV"][i].get("speaker_id")) for i in ids]), votes)
+
+
+def audit_emotiontalk(raw):
+    """发布标注的结构核查：不做任何统计推断，只数一致的条数。"""
+    conds = [c for c in ET_DIRS if c in raw]
+    ids = sorted(set.intersection(*[set(raw[c]) for c in conds]))
+    n = len(ids)
+    out = {"各标注包的话语数": {ET_DIRS[c]: len(raw[c]) for c in conds}, "共同话语数": n}
+
+    def argmax_set(d):
+        m = max(d.values())
+        return {k for k, v in d.items() if v == m}
+
+    lab = {c: {i: {k: v["emotion"] for k, v in raw[c][i]["data"].items()} for i in ids}
+           for c in conds}
+    within = {}
+    for c in conds:
+        st = Counter()
+        for i in ids:
+            r = raw[c][i]
+            res, d = r.get("emotion_result"), r["data"]
+            ks = sorted(d)
+            cnt = Counter(d[k]["emotion"] for k in ks)
+            conf_sum = defaultdict(float)
+            for k in ks:
+                conf_sum[d[k]["emotion"]] += float(d[k].get("Confidence_degree", 0) or 0)
+            conf_mean = {e: conf_sum[e] / cnt[e] for e in cnt}
+            rest = Counter(d[k]["emotion"] for k in ks[1:])
+            tops = argmax_set(cnt)
+            st["等于第一个标注键（A）的类别"] += res == d[ks[0]]["emotion"]
+            st["属于五票中票数最多的类别"] += res in tops
+            st["五票有唯一最高票"] += len(tops) == 1
+            st["等于置信度求和最大的类别"] += res in argmax_set(conf_sum)
+            st["等于平均置信度最大的类别（论文公式）"] += res in argmax_set(conf_mean)
+            st["键 A 的类别属于其余各票中票数最多的类别"] += d[ks[0]]["emotion"] in argmax_set(rest)
+        within[ET_DIRS[c]] = {k: v / n for k, v in st.items()}
+    out["各标注包内 emotion_result 的来源（占共同话语的比例）"] = within
+
+    between = {}
+    for x, y in [("A", "AV"), ("V", "AV"), ("T", "AV"), ("A", "V")]:
+        if x not in raw or y not in raw:
+            continue
+        st, same_key, cross_key = Counter(), Counter(), Counter()
+        for i in ids:
+            a, b = lab[x][i], lab[y][i]
+            st["emotion_result 相同"] += raw[x][i].get("emotion_result") == raw[y][i].get("emotion_result")
+            st["五票的类别计数完全相同"] += Counter(a.values()) == Counter(b.values())
+            for k in a:
+                for k2 in b:
+                    tgt = same_key if k == k2 else cross_key
+                    tgt[k if k == k2 else "all"] += a[k] == b[k2]
+                    tgt[("n", k) if k == k2 else ("n", "all")] += 1
+        res = {k: v / n for k, v in st.items()}
+        res["同一标注键在两个包中类别相同的比例"] = {
+            k: same_key[k] / same_key[("n", k)] for k in sorted(k for k in same_key if isinstance(k, str))}
+        res["不同标注键在两个包中类别相同的比例"] = cross_key["all"] / max(cross_key[("n", "all")], 1)
+        between[f"{ET_DIRS[x]} 对 {ET_DIRS[y]}"] = res
+    out["标注包之间"] = between
+    return out
 
 
 # ---------- 基本量 ----------
@@ -392,6 +491,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--cremad")
     ap.add_argument("--ravdess")
+    ap.add_argument("--emotiontalk")
+    ap.add_argument("--emotiontalk-keys", default="ABCDE")
     ap.add_argument("--out", default="results")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
@@ -400,12 +501,19 @@ def main():
         dss["cremad"] = load_cremad(args.cremad)
     if args.ravdess:
         dss["ravdess"] = load_ravdess(args.ravdess)
+    if args.emotiontalk:
+        raw = read_emotiontalk(args.emotiontalk)
+        with open(os.path.join(args.out, "emotiontalk_audit.json"), "w", encoding="utf-8") as f:
+            json.dump(audit_emotiontalk(raw), f, ensure_ascii=False, indent=2)
+        print("[EmotionTalk] 结构核查完成")
+        keys = args.emotiontalk_keys
+        dss["emotiontalk" if keys == "ABCDE" else f"emotiontalk_{keys}"] = load_emotiontalk(raw, keys)
     for k, ds in dss.items():
         res = analyse(ds)
         with open(os.path.join(args.out, f"label_analysis_{k}.json"), "w", encoding="utf-8") as f:
             json.dump(res, f, ensure_ascii=False, indent=2)
         print(f"[{ds.name}] 完成")
-    if len(dss) == 2:
+    if "cremad" in dss and "ravdess" in dss:
         shared = {"CREMA-D": ["A", "D", "F", "H", "N", "S"],
                   "RAVDESS-Speech": ["angry", "disgust", "fearful", "happy", "neutral", "sad"]}
         res = transfer(dss["cremad"], dss["ravdess"], shared)
